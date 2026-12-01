@@ -933,6 +933,46 @@ func assertSequentialContentBlocks(t *testing.T, events []sseEvent) {
 	}
 }
 
+func TestStreaming_DSFOrphanToolCloser(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, lastChunk, finish, want string
+		tool                                 bool
+	}{
+		{"drops split trailing marker", "dsf", `toolcall>\n`, "tool_calls", "", true},
+		{"keeps literal in prose", "dsf", `toolcall> is a tag.`, "tool_calls", "</toolcall> is a tag.", true},
+		{"keeps other model", "other", `toolcall>`, "tool_calls", "</toolcall>", true},
+		{"keeps text without a tool", "dsf", `toolcall>`, "stop", "</toolcall>", false},
+		{"keeps text on truncated response", "dsf", `toolcall>`, "length", "</toolcall>", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chunks []string
+			if tc.tool {
+				chunks = append(chunks, `{"id":"c1","model":"upstream","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"tickets__tickets","arguments":"{\"action\":\"list\"}"}}]}}]}`)
+			}
+			chunks = append(chunks,
+				`{"choices":[{"delta":{"content":"</"}}]}`,
+				`{"choices":[{"delta":{"content":"`+tc.lastChunk+`"}}]}`,
+				`{"choices":[{"delta":{},"finish_reason":"`+tc.finish+`"}]}`)
+			events := runStream(t, `{"model":"`+tc.model+`","stream":true}`, chunks...)
+			assertSequentialContentBlocks(t, events)
+			var text, input, stop string
+			for _, e := range events {
+				text += gjson.Get(e.Payload, "delta.text").String()
+				input += gjson.Get(e.Payload, "delta.partial_json").String()
+				if e.Type == "message_delta" {
+					stop = gjson.Get(e.Payload, "delta.stop_reason").String()
+				}
+			}
+			if text != tc.want || (tc.tool && gjson.Get(input, "action").String() != "list") {
+				t.Fatalf("text=%q, want=%q, tool input=%q", text, tc.want, input)
+			}
+			if tc.finish == "tool_calls" && stop != "tool_use" {
+				t.Fatalf("stop reason=%q, want tool_use", stop)
+			}
+		})
+	}
+}
+
 func TestStreaming_InterleavedContentAndToolUse_StrictSequentialBlocks(t *testing.T) {
 	events := runStream(t, streamReq,
 		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":"}}]},"finish_reason":null}]}`,

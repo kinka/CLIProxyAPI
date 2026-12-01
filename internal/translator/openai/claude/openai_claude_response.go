@@ -68,6 +68,8 @@ type ConvertOpenAIResponseToAnthropicParams struct {
 	UsageOutputTokens     int64
 	UsageCachedTokens     int64
 	UsageCacheWriteTokens int64
+	// 仅为 Anthropic 流式请求中的 dsf 别名过滤残留标签。
+	DropDSFToolCloser bool
 }
 
 // InterleavedContentChunk stores a buffered chunk of text or thinking arriving while a tool call is open
@@ -123,6 +125,7 @@ func ConvertOpenAIResponseToClaude(_ context.Context, _ string, originalRequestR
 			UsageOutputTokens:           0,
 			UsageCachedTokens:           0,
 			UsageCacheWriteTokens:       0,
+			DropDSFToolCloser:           gjson.GetBytes(originalRequestRawJSON, "model").String() == "dsf",
 		}
 	}
 
@@ -684,8 +687,13 @@ func emitBufferedInterleavedContent(param *ConvertOpenAIResponseToAnthropicParam
 	if param == nil || len(param.InterleavedContentChunks) == 0 {
 		return
 	}
-	for _, chunk := range param.InterleavedContentChunks {
+	for i, chunk := range param.InterleavedContentChunks {
 		if chunk.Text == "" {
+			continue
+		}
+		// Match the full trailing block after all of its SSE fragments have arrived.
+		if param.DropDSFToolCloser && param.SawToolCall && i == len(param.InterleavedContentChunks)-1 && chunk.Type == "text" &&
+			strings.TrimSpace(chunk.Text) == "</toolcall>" && effectiveOpenAIFinishReason(param) == "tool_calls" {
 			continue
 		}
 		idx := param.NextContentBlockIndex
